@@ -1,0 +1,162 @@
+name: Synthetic Transport Qualification
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Externally approved exact commit SHA (40 lowercase hex)
+        required: true
+        type: string
+      recipient_k1:
+        description: Intermediate native age X25519 public recipient
+        required: true
+        type: string
+      recipient_k2:
+        description: Phone native age X25519 public recipient
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: synthetic-transport-qualification
+  cancel-in-progress: false
+env:
+  EXPECTED_SHA: ${{ inputs.expected_sha }}
+  RECIPIENT_K1: ${{ inputs.recipient_k1 }}
+  RECIPIENT_K2: ${{ inputs.recipient_k2 }}
+# External admission is mandatory: exact reviewed main ref, no unrelated secrets,
+# restricted environment and actors, debug logging disabled, no paid overage,
+# single authorized dispatch; no other run or workflow may access K1.
+# An if/expected_sha check in this file is not protection from a modified workflow.
+jobs:
+  build:
+    name: Build
+    if: >-
+      github.repository == 'efremov-aleksei-96/roamglyph-transport-qualification' &&
+      github.ref == 'refs/heads/main' && github.actor == 'efremov-aleksei-96' &&
+      github.run_attempt == 1 && github.sha == inputs.expected_sha &&
+      github.workflow_sha == inputs.expected_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      id_x1: ${{ steps.x1.outputs.artifact-id }}
+      digest_x1: ${{ steps.x1.outputs.artifact-digest }}
+      id_x2: ${{ steps.x2.outputs.artifact-id }}
+      digest_x2: ${{ steps.x2.outputs.artifact-digest }}
+    steps:
+      - name: Checkout exact approved source
+        id: checkout
+        shell: bash
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          workspace_entries=$(ls -A)
+          test -z "$workspace_entries"
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git init --quiet --template= .
+          git -c credential.helper= -c http.sslVerify=true -c http.followRedirects=false fetch --quiet --depth=1 --no-tags --no-recurse-submodules https://github.com/efremov-aleksei-96/roamglyph-transport-qualification.git "$EXPECTED_SHA"
+          test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$EXPECTED_SHA"
+          test "$(git ls-tree -r --format='%(objectmode) %(path)' "$EXPECTED_SHA")" = "$(printf '%s\n' '100644 .github/workflows/qualification.yml' '100644 qualify.py')"
+          git -c core.hooksPath=/dev/null checkout --quiet --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Install distribution age package
+        run: |
+          test "${RUNNER_DEBUG:-0}" != 1
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+      - name: Generate synthetic data and encrypt
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 qualify.py build
+      - name: Upload intermediate X1 ciphertext only
+        id: x1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: intermediate-X1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rg-transport-qualification/out/X1/payload.age
+          retention-days: 1
+          archive: true
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: false
+      - name: Upload intermediate X2 ciphertext only
+        id: x2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: intermediate-X2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rg-transport-qualification/out/X2/payload.age
+          retention-days: 1
+          archive: true
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: false
+      - name: Clean runner staging
+        if: always() && steps.checkout.outcome == 'success'
+        run: python3 qualify.py runner-cleanup
+  receive:
+    name: Receive
+    permissions:
+      actions: read
+    needs: build
+    if: >-
+      needs.build.result == 'success' &&
+      github.repository == 'efremov-aleksei-96/roamglyph-transport-qualification' &&
+      github.ref == 'refs/heads/main' && github.actor == 'efremov-aleksei-96' &&
+      github.run_attempt == 1 && github.sha == inputs.expected_sha &&
+      github.workflow_sha == inputs.expected_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: transport-receiver
+    steps:
+      - name: Checkout exact approved synthetic source
+        id: checkout
+        shell: bash
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$PWD" = "$GITHUB_WORKSPACE"
+          workspace_entries=$(ls -A)
+          test -z "$workspace_entries"
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git init --quiet --template= .
+          git -c credential.helper= -c http.sslVerify=true -c http.followRedirects=false fetch --quiet --depth=1 --no-tags --no-recurse-submodules https://github.com/efremov-aleksei-96/roamglyph-transport-qualification.git "$EXPECTED_SHA"
+          test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$EXPECTED_SHA"
+          test "$(git ls-tree -r --format='%(objectmode) %(path)' "$EXPECTED_SHA")" = "$(printf '%s\n' '100644 .github/workflows/qualification.yml' '100644 qualify.py')"
+          git -c core.hooksPath=/dev/null checkout --quiet --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Install distribution age package
+        run: |
+          test "${RUNNER_DEBUG:-0}" != 1
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+      - name: Receive, verify, test and encrypt for phone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRANSPORT_K1: ${{ secrets.TRANSPORT_K1 }}
+          ID_X1: ${{ needs.build.outputs.id_x1 }}
+          DIGEST_X1: ${{ needs.build.outputs.digest_x1 }}
+          ID_X2: ${{ needs.build.outputs.id_x2 }}
+          DIGEST_X2: ${{ needs.build.outputs.digest_x2 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 qualify.py receive
+      - name: Upload delivery X1 ciphertext only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: delivery-X1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rg-transport-qualification/out/X1/payload.age
+          retention-days: 1
+          archive: true
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: false
+      - name: Upload delivery X2 ciphertext only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: delivery-X2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rg-transport-qualification/out/X2/payload.age
+          retention-days: 1
+          archive: true
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: false
+      - name: Clean runner staging
+        if: always() && steps.checkout.outcome == 'success'
+        run: python3 qualify.py runner-cleanup
